@@ -6,6 +6,9 @@ on:
       - 'v*' # Сборка запустится автоматически при создании тега версии (например, v1.1.0)
   workflow_dispatch: # Позволяет запускать сборку вручную кнопкой во вкладке Actions
 
+permissions:
+  contents: write # Нужно, чтобы создать релиз и приложить к нему exe
+
 jobs:
   build:
     runs-on: windows-latest
@@ -16,10 +19,15 @@ jobs:
 
       - name: Настройка .NET
         uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Тесты
+        run: dotnet test RecentHub.Tests
 
       - name: Сборка готового .exe (Release)
         run: |
-          dotnet publish RecentHub.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
+          dotnet publish RecentHub/RecentHub.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o ./publish
 
       - name: Архивация сборки
         run: |

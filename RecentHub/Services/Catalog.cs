@@ -10,55 +10,48 @@ public static class Catalog
 {
     private static readonly string[] NoiseNameTokens =
     {
-        "uninstall", "unins", "удал", "деинстал",
+        "uninstall", "unins", "удалить", "удаление", "деинстал",
         "readme", "release notes", "what's new", "whats new"
     };
 
     // ---------- public ----------
 
-    public static AppEntry CreateFromExe(string exe, string? aumid)
+    public static AppEntry CreateFromExe(string exe, string name) => new()
     {
-        string name = FriendlyName(exe);
+        Id = "exe:" + exe.ToLowerInvariant(),
+        Name = name,
+        LaunchPath = exe,
+        TargetExe = exe
+    };
 
-        return new AppEntry
-        {
-            Id = aumid != null ? "aumid:" + aumid.ToLowerInvariant() : "exe:" + exe.ToLowerInvariant(),
-            Name = name,
-            LaunchPath = aumid != null ? null : exe,
-            TargetExe = exe,
-            Aumid = aumid
-        };
+    public static async Task RescanAsync(AppStore store)
+    {
+        // Both scans run at once. An empty list means that the scan failed, see Merge.
+        var shortcuts = Guard(Sta.Run("RecentHub shortcut scan", ScanShortcuts));
+        var packaged = Guard(Task.Run(ScanPackaged));
+
+        var foundShortcuts = await shortcuts;
+        var foundPackaged = await packaged;
+
+        // Checking files may wake up a sleeping drive, so it is done away from the UI thread.
+        var paths = store.Apps.SelectMany(a => new[] { a.TargetExe, a.LaunchPath }).OfType<string>().ToList();
+        var missing = await Task.Run(() => FindMissing(paths));
+
+        Merge(store, foundShortcuts, foundPackaged, missing);
+        store.Save();
     }
 
-    public static async Task RescanAsync(AppStore store, Action? onChanged = null)
+    private static async Task<List<AppEntry>> Guard(Task<List<AppEntry>> scan)
     {
-        List<AppEntry> shortcuts;
         try
         {
-            shortcuts = await ScanShortcutsAsync();
+            return await scan;
         }
         catch (Exception ex)
         {
             Log.Write(ex);
-            shortcuts = new List<AppEntry>();
+            return new List<AppEntry>();
         }
-        Merge(store, shortcuts);
-        store.Save();
-        onChanged?.Invoke();
-
-        List<AppEntry> packaged;
-        try
-        {
-            packaged = await Task.Run(ScanPackaged);
-        }
-        catch (Exception ex)
-        {
-            Log.Write(ex);
-            packaged = new List<AppEntry>();
-        }
-        Merge(store, packaged);
-        store.Save();
-        onChanged?.Invoke();
     }
 
     /// <summary>Adds an .exe or .lnk chosen by the user. Returns the existing entry if it is already known.</summary>
@@ -81,7 +74,7 @@ public static class Catalog
                     !target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
                     return null;
                 id = "lnk:" + full.ToLowerInvariant();
-                name = Path.GetFileNameWithoutExtension(full);
+                name = CleanName(Path.GetFileNameWithoutExtension(full));
                 launch = full;
             }
             else if (full.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
@@ -104,6 +97,7 @@ public static class Catalog
             if (existing != null)
             {
                 existing.Hidden = false;
+                existing.RemovedUtc = null;
                 return existing;
             }
 
@@ -126,22 +120,19 @@ public static class Catalog
 
     // ---------- scan ----------
 
-    private static Task<List<AppEntry>> ScanShortcutsAsync()
+    private static IEnumerable<string> EnumerateShortcuts(string root, EnumerationOptions options)
     {
-        // WScript.Shell is an apartment-threaded COM object; keep its scan on one STA thread.
-        var tcs = new TaskCompletionSource<List<AppEntry>>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var thread = new Thread(() =>
+        try
         {
-            try { tcs.SetResult(ScanShortcuts()); }
-            catch (Exception ex) { tcs.SetException(ex); }
-        })
+            return Directory.EnumerateFiles(root, "*.lnk", options)
+                .OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+        }
+        catch (Exception ex)
         {
-            IsBackground = true,
-            Name = "RecentHub shortcut scan"
-        };
-        thread.SetApartmentState(ApartmentState.STA);
-        thread.Start();
-        return tcs.Task;
+            Log.Write(ex);
+            return Array.Empty<string>();
+        }
     }
 
     private static List<AppEntry> ScanShortcuts()
@@ -174,55 +165,51 @@ public static class Catalog
                 MaxRecursionDepth = 8
             };
 
-            foreach (var root in roots)
+            // Autostart shortcuts go last: they often carry worse names ("Telegram.exe — ярлык"),
+            // and only the first shortcut to each program is kept.
+            var startup = new[]
             {
-                IEnumerable<string> files;
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup),
+                Environment.GetFolderPath(Environment.SpecialFolder.Startup)
+            };
+            var files = roots
+                .SelectMany(root => EnumerateShortcuts(root, options))
+                .OrderBy(f => startup.Any(s => s.Length > 0 && f.StartsWith(s, StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+            foreach (var lnk in files)
+            {
                 try
                 {
-                    files = Directory.EnumerateFiles(root, "*.lnk", options)
-                        .OrderBy(f => f, StringComparer.CurrentCultureIgnoreCase)
-                        .ToList();
+                    var name = Path.GetFileNameWithoutExtension(lnk).Trim();
+                    if (name.Length == 0 || IsNoiseName(name)) continue;
+
+                    var id = "lnk:" + lnk.ToLowerInvariant();
+                    if (!seenIds.Add(id)) continue;
+
+                    var target = ResolveShortcut(shell, lnk);
+                    if (target == null || target.Length == 0) continue;
+                    if (!target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!File.Exists(target)) continue;
+
+                    var targetFile = Path.GetFileName(target);
+                    if (targetFile.Contains("unins", StringComparison.OrdinalIgnoreCase) ||
+                        targetFile.Equals("uninstall.exe", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (!seenTargets.Add(target)) continue;
+
+                    result.Add(new AppEntry
+                    {
+                        Id = id,
+                        Name = CleanName(name),
+                        LaunchPath = lnk,
+                        TargetExe = target
+                    });
                 }
                 catch (Exception ex)
                 {
                     Log.Write(ex);
-                    continue;
-                }
-
-                foreach (var lnk in files)
-                {
-                    try
-                    {
-                        var name = Path.GetFileNameWithoutExtension(lnk).Trim();
-                        if (name.Length == 0 || IsNoiseName(name)) continue;
-
-                        var id = "lnk:" + lnk.ToLowerInvariant();
-                        if (!seenIds.Add(id)) continue;
-
-                        var target = ResolveShortcut(shell, lnk);
-                        if (target == null || target.Length == 0) continue;
-                        if (!target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) continue;
-                        if (!File.Exists(target)) continue;
-
-                        var targetFile = Path.GetFileName(target);
-                        if (targetFile.Contains("unins", StringComparison.OrdinalIgnoreCase) ||
-                            targetFile.Equals("uninstall.exe", StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        if (!seenTargets.Add(target)) continue;
-
-                        result.Add(new AppEntry
-                        {
-                            Id = id,
-                            Name = name,
-                            LaunchPath = lnk,
-                            TargetExe = target
-                        });
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Write(ex);
-                    }
                 }
             }
         }
@@ -262,7 +249,7 @@ public static class Catalog
         }
     }
 
-    private static string? ResolveShortcut(string lnk)
+    internal static string? ResolveShortcut(string lnk)
     {
         var shellType = Type.GetTypeFromProgID("WScript.Shell");
         if (shellType == null) return null;
@@ -357,66 +344,111 @@ public static class Catalog
 
     // ---------- merge ----------
 
-    private static void Merge(AppStore store, List<AppEntry> scanned)
+    /// <summary>
+    /// Brings the catalog in line with a complete scan. Both lists are needed at once: an entry is dropped
+    /// for being absent from its own list, and an empty list (a failed scan) drops nothing.
+    /// </summary>
+    internal static void Merge(
+        AppStore store, List<AppEntry> shortcuts, List<AppEntry> packaged, IReadOnlySet<string> missingFiles)
     {
         var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var targets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-        foreach (var incoming in scanned)
+        foreach (var incoming in shortcuts.Concat(packaged))
         {
             if (incoming.TargetExe != null && !targets.Add(incoming.TargetExe)) continue;
+            keep.Add(incoming.Id);
 
             var existing = store.Apps.FirstOrDefault(a =>
                 a.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase));
 
-            if (existing == null && incoming.TargetExe != null)
-            {
-                // The same app may be known under an old shortcut path or as an auto-added exe.
-                var previous = store.Apps.FirstOrDefault(a =>
-                    !a.Id.Equals(incoming.Id, StringComparison.OrdinalIgnoreCase) &&
-                    a.TargetExe != null &&
-                    a.TargetExe.Equals(incoming.TargetExe, StringComparison.OrdinalIgnoreCase));
-
-                if (previous != null)
-                {
-                    incoming.IsPinned = previous.IsPinned;
-                    incoming.PinOrder = previous.PinOrder;
-                    incoming.LastLaunchUtc = previous.LastLaunchUtc;
-                    incoming.Hidden = previous.Hidden;
-                    store.Apps.Remove(previous);
-                }
-            }
+            // The same app may also be known under an old shortcut path or as an auto-added exe.
+            var twin = incoming.TargetExe == null ? null : store.Apps.FirstOrDefault(a =>
+                !ReferenceEquals(a, existing) && !a.Id.StartsWith("aumid:") &&
+                incoming.TargetExe.Equals(a.TargetExe, StringComparison.OrdinalIgnoreCase));
+            if (twin != null) store.Apps.Remove(twin);
 
             if (existing == null)
             {
+                if (twin != null)
+                {
+                    incoming.IsPinned = twin.IsPinned;
+                    incoming.PinOrder = twin.PinOrder;
+                    incoming.LastLaunchUtc = twin.LastLaunchUtc;
+                    incoming.Hidden = twin.Hidden;
+                    incoming.RemovedUtc = twin.RemovedUtc;
+                }
                 store.Apps.Add(incoming);
+                continue;
+            }
+
+            if (existing.IconSourceDiffers(incoming)) existing.IconRequested = false;
+            existing.Name = incoming.Name;
+            existing.LaunchPath = incoming.LaunchPath;
+            existing.TargetExe = incoming.TargetExe;
+            existing.Aumid = incoming.Aumid;
+            if (twin is { IsRemoved: false })
+            {
+                existing.RegisterLaunch(twin.LastLaunchUtc);
+                if (twin.IsPinned && !existing.IsPinned && !existing.IsRemoved)
+                {
+                    existing.IsPinned = true;
+                    existing.PinOrder = twin.PinOrder;
+                }
+            }
+        }
+
+        bool Missing(string? path) => string.IsNullOrEmpty(path) || missingFiles.Contains(path);
+
+        foreach (var app in store.Apps.ToList())
+        {
+            // The user's decisions (pinned, hidden, removed) outlive the shortcut.
+            if (keep.Contains(app.Id) || app.IsPinned || app.Hidden || app.IsRemoved) continue;
+
+            bool launched = app.LastLaunchUtc != default;
+            bool gone;
+            if (app.Id.StartsWith("lnk:"))
+            {
+                gone = shortcuts.Count > 0 && (!launched || Missing(app.TargetExe));
+                // The shortcut was deleted, but the program was used and is still there.
+                if (!gone && Missing(app.LaunchPath)) app.LaunchPath = app.TargetExe;
+            }
+            else if (app.Id.StartsWith("aumid:"))
+            {
+                gone = packaged.Count > 0 && !launched;
             }
             else
             {
-                existing.Name = incoming.Name;
-                existing.LaunchPath = incoming.LaunchPath;
-                existing.TargetExe = incoming.TargetExe;
-                existing.Aumid = incoming.Aumid;
+                gone = Missing(app.TargetExe);
             }
 
-            keep.Add(incoming.Id);
+            if (gone) store.Apps.Remove(app);
         }
+    }
 
-        // Drop unpinned shortcuts that no longer exist in the Start menu.
-        // Hidden and pinned entries are kept, and packaged apps that were launched are kept.
-        store.Apps.RemoveAll(a =>
-            !a.IsPinned && !a.Hidden &&
-            (a.Id.StartsWith("lnk:") || a.Id.StartsWith("aumid:")) &&
-            !keep.Contains(a.Id) &&
-            !(a.Id.StartsWith("aumid:") && a.LastLaunchUtc != default));
-
-        // Auto-added exe entries whose file disappeared.
-        store.Apps.RemoveAll(a =>
-            a.Id.StartsWith("exe:") && !a.IsPinned && !a.Hidden &&
-            a.TargetExe != null && !File.Exists(a.TargetExe));
+    /// <summary>Files that do not exist. A path on a disconnected drive does not count as missing.</summary>
+    private static HashSet<string> FindMissing(IEnumerable<string> paths)
+    {
+        var missing = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var path in paths)
+        {
+            if (File.Exists(path)) continue;
+            var root = Path.GetPathRoot(path);
+            if (!string.IsNullOrEmpty(root) && Directory.Exists(root)) missing.Add(path);
+        }
+        return missing;
     }
 
     // ---------- helpers ----------
+
+    /// <summary>"Telegram.exe — ярлык" and "Telegram.exe - Shortcut" become "Telegram".</summary>
+    internal static string CleanName(string name)
+    {
+        var clean = name;
+        foreach (var suffix in new[] { " — ярлык", " - ярлык", " - Shortcut", ".exe" })
+            if (clean.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) clean = clean[..^suffix.Length].Trim();
+        return clean.Length == 0 ? name : clean;
+    }
 
     private static bool IsNoiseName(string name)
     {
@@ -426,7 +458,7 @@ public static class Catalog
         return false;
     }
 
-    private static string FriendlyName(string exe)
+    internal static string FriendlyName(string exe)
     {
         try
         {

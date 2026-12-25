@@ -42,8 +42,8 @@ public static class Launcher
 
     public static bool CanShowInFolder(AppEntry entry)
     {
-        if (!string.IsNullOrEmpty(entry.TargetExe) && File.Exists(entry.TargetExe)) return true;
-        if (!string.IsNullOrEmpty(entry.LaunchPath) && File.Exists(entry.LaunchPath)) return true;
+        // No disk access here: this runs while the context menu opens, and the drive may be asleep.
+        if (!string.IsNullOrEmpty(entry.TargetExe) || !string.IsNullOrEmpty(entry.LaunchPath)) return true;
         return ResolvePackageFolder(entry.Aumid) != null;
     }
 

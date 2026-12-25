@@ -10,12 +10,14 @@ public partial class App : Application
     private Mutex? _mutex;
     private EventWaitHandle? _showEvent;
     private MainWindow? _window;
+    private AppStore? _store;
+    private ProcessWatcher? _watcher;
     private bool _isExiting;
 
     protected override void OnStartup(StartupEventArgs e)
     {
-        _mutex = new Mutex(true, @"Local\RecentHub.Single", out bool created);
-        _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\RecentHub.Show");
+        _mutex = new Mutex(true, @"Local\RecentHub.Single" + AppProfile.Suffix, out bool created);
+        _showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\RecentHub.Show" + AppProfile.Suffix);
 
         if (!created)
         {
@@ -44,17 +46,19 @@ public partial class App : Application
             args.SetObserved();
         };
 
-        var store = AppStore.Load();
+        Native.DisablePowerThrottling();
+
+        var store = _store = AppStore.Load();
 
         try
         {
             if (!store.Data.FirstRunDone)
             {
-                Autostart.Set(true);
+                if (AppProfile.IsDefault) Autostart.Set(true);
                 store.Data.FirstRunDone = true;
                 store.Save();
             }
-            else if (Autostart.IsEnabled())
+            else if (AppProfile.IsDefault && Autostart.IsEnabled())
             {
                 // The exe may have been moved since the last run: keep the path current.
                 Autostart.Set(true);
@@ -72,9 +76,11 @@ public partial class App : Application
         _window.MarkReady();
 
         _window.SetScanning(true);
-        new ProcessWatcher(store).Start();
+        _watcher = new ProcessWatcher(store);
+        _watcher.Changed += RefreshUi;
+        _watcher.Start();
 
-        _ = InitialLoadAsync(store);
+        _ = RescanAsync();
 
         var listener = new Thread(() =>
         {
@@ -98,15 +104,15 @@ public partial class App : Application
         listener.Start();
     }
 
-    private async Task InitialLoadAsync(AppStore store)
+    /// <summary>Scans the Start menu and the launch history. Used at startup and by the menu command.</summary>
+    public async Task RescanAsync()
     {
+        if (_store == null || _watcher == null) return;
+        _window?.SetScanning(true);
         try
         {
-            await Catalog.RescanAsync(store, RefreshUi);
-            HistoryImporter.Import(store);
-            store.Save();
-            RefreshUi();
-            IconWarmer.WarmAsync(Dispatcher, store.Apps);
+            await Catalog.RescanAsync(_store);
+            await _watcher.ImportFullHistoryAsync();
         }
         catch (Exception ex)
         {
@@ -127,12 +133,14 @@ public partial class App : Application
     {
         _isExiting = true;
         _window?.AllowClose();
+        _store?.Flush();
         base.OnSessionEnding(e);
     }
 
     protected override void OnExit(ExitEventArgs e)
     {
         _isExiting = true;
+        _store?.Flush();
         try { _mutex?.ReleaseMutex(); } catch { }
         _mutex?.Dispose();
         _showEvent?.Dispose();

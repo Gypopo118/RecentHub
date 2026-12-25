@@ -6,23 +6,17 @@ using RecentHub.Models;
 namespace RecentHub.Services;
 
 /// <summary>
-/// Polls visible top-level windows and records their launch time. No admin rights needed.
+/// Notices launches and reports them through <see cref="Changed"/>. No admin rights needed.
+/// Two sources complement each other: visible top-level windows (every 2 seconds) and Explorer's launch
+/// history (every 6 seconds), which also covers tray-only and very short-lived programs.
 /// Apps launched from any drive are auto-added if they are not in the catalog yet.
 /// Store/UWP apps are identified by the AUMID of the window, not by ApplicationFrameHost.
 /// </summary>
 public sealed class ProcessWatcher
 {
-    private sealed record Hit(IntPtr Hwnd, string Exe, string? Aumid, string Title, DateTime StartUtc);
+    private sealed record Hit(string Exe, string? Aumid, string Title, DateTime LaunchUtc, string? NewAppName);
 
-    private static readonly HashSet<string> IgnoredExeNames = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "ApplicationFrameHost.exe", "ShellExperienceHost.exe", "StartMenuExperienceHost.exe",
-        "SearchHost.exe", "SearchApp.exe", "TextInputHost.exe", "LockApp.exe",
-        "WidgetService.exe", "Widgets.exe", "RuntimeBroker.exe", "backgroundTaskHost.exe",
-        "explorer.exe", "dllhost.exe", "sihost.exe", "taskhostw.exe", "ctfmon.exe",
-        "MicrosoftEdgeUpdate.exe", "GoogleUpdate.exe", "GoogleCrashHandler.exe",
-        "GoogleCrashHandler64.exe", "msedgewebview2.exe"
-    };
+    private sealed record ScanResult(Dictionary<IntPtr, uint> Windows, List<Hit> Hits);
 
     private static readonly string[] JunkTitles =
     {
@@ -36,26 +30,25 @@ public sealed class ProcessWatcher
         "ApplicationFrameHost", "Microsoft.Windows.Shell."
     };
 
+    private const int HistoryEveryTicks = 3;
+
     private readonly AppStore _store;
     private readonly DispatcherTimer _timer;
-    private readonly HashSet<IntPtr> _seenWindows = new();
-    private readonly string _windowsDir;
-    private readonly string _windowsAppsDir;
     private readonly string? _selfExe;
+
+    private Dictionary<IntPtr, uint>? _windows; // app windows on screen at the previous tick
+    private DateTime _historySinceUtc = DateTime.MinValue;
+    private int _tick;
     private bool _busy;
+
+    public event Action? Changed;
 
     public ProcessWatcher(AppStore store)
     {
         _store = store;
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2) };
         _timer.Tick += async (_, _) => await TickAsync();
-
-        _windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows)
-            .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        _windowsAppsDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "WindowsApps")
-            .TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        _selfExe = Environment.ProcessPath ?? Process.GetCurrentProcess().MainModule?.FileName;
+        _selfExe = Environment.ProcessPath;
     }
 
     public void Start()
@@ -64,26 +57,33 @@ public sealed class ProcessWatcher
         _ = TickAsync();
     }
 
+    /// <summary>Reads the whole launch history again, e.g. after a rescan has added new apps.</summary>
+    public async Task ImportFullHistoryAsync()
+    {
+        _historySinceUtc = DateTime.MinValue;
+        bool changed = await ImportHistoryAsync();
+        if (_historySinceUtc == DateTime.MinValue) _historySinceUtc = DateTime.UtcNow;
+        if (changed) OnChanged();
+    }
+
     private async Task TickAsync()
     {
         if (_busy) return;
         _busy = true;
         try
         {
-            foreach (var hwnd in _seenWindows.Where(h => !Native.IsWindow(h)).ToList())
-                _seenWindows.Remove(hwnd);
-
-            var known = new HashSet<IntPtr>(_seenWindows);
-            var hits = await Task.Run(() => Scan(known));
+            var previous = _windows;
+            var result = await Task.Run(() => Scan(previous));
+            _windows = result.Windows;
 
             bool changed = false;
-            foreach (var hit in hits)
-            {
-                _seenWindows.Add(hit.Hwnd);
-                changed |= Apply(hit);
-            }
+            foreach (var hit in result.Hits) changed |= Apply(hit);
 
-            if (changed) _store.Save();
+            // The first import is made by the initial scan, once the catalog is complete.
+            if (++_tick % HistoryEveryTicks == 0 && _historySinceUtc != DateTime.MinValue)
+                changed |= await ImportHistoryAsync();
+
+            if (changed) OnChanged();
         }
         catch (Exception ex)
         {
@@ -95,50 +95,73 @@ public sealed class ProcessWatcher
         }
     }
 
-    private List<Hit> Scan(HashSet<IntPtr> known)
+    private async Task<bool> ImportHistoryAsync()
     {
+        var launches = await HistoryImporter.ReadAsync(_historySinceUtc);
+        if (launches.Count == 0) return false;
+        if (launches[^1].Utc > _historySinceUtc) _historySinceUtc = launches[^1].Utc;
+        return HistoryImporter.Apply(_store, launches);
+    }
+
+    private void OnChanged()
+    {
+        _store.Save();
+        Changed?.Invoke();
+    }
+
+    /// <summary>
+    /// Finds app windows that were not there at the previous tick. A process that had no window and got one
+    /// counts as launched now, even if it has been running for hours: this is how Telegram comes back from
+    /// the tray. On the first tick there is nothing to compare with, so the process start time is used.
+    /// </summary>
+    private ScanResult Scan(Dictionary<IntPtr, uint>? previous)
+    {
+        var windows = new Dictionary<IntPtr, uint>();
         var hits = new List<Hit>();
-        var frameStartByAumid = new Dictionary<string, DateTime?>(StringComparer.OrdinalIgnoreCase);
+        var previousPids = previous == null ? new HashSet<uint>() : new HashSet<uint>(previous.Values);
+        var now = DateTime.UtcNow;
 
         Native.EnumWindows((hwnd, _) =>
         {
             try
             {
-                if (known.Contains(hwnd)) return true;
                 if (!Native.IsWindowVisible(hwnd)) return true;
-                if (Native.IsCloaked(hwnd)) return true;
-                if (Native.IsToolWindow(hwnd)) return true;
-                if (Native.HasOwner(hwnd)) return true;
-                if (Native.GetWindowTextLength(hwnd) == 0) return true;
-
-                var title = Native.GetWindowTitle(hwnd).Trim();
-                if (title.Length == 0) return true;
-                if (JunkTitles.Any(t => title.Equals(t, StringComparison.OrdinalIgnoreCase))) return true;
 
                 Native.GetWindowThreadProcessId(hwnd, out uint pid);
                 if (pid == 0 || pid == (uint)Environment.ProcessId) return true;
 
-                using var process = Process.GetProcessById((int)pid);
-                var startUtc = process.StartTime.ToUniversalTime();
+                // Known windows stay known while they are visible, also on another virtual desktop.
+                if (previous != null && previous.TryGetValue(hwnd, out uint knownPid) && knownPid == pid)
+                {
+                    windows[hwnd] = pid;
+                    return true;
+                }
+
+                if (!IsAppWindow(hwnd, out var title)) return true;
+
+                bool cloaked = Native.IsCloaked(hwnd);
+                if (cloaked && previous != null) return true;
+
                 var (exe, processAumid) = Native.QueryProcess((int)pid);
                 if (string.IsNullOrEmpty(exe)) return true;
                 if (string.Equals(exe, _selfExe, StringComparison.OrdinalIgnoreCase)) return true;
 
                 var aumid = Native.GetWindowAumid(hwnd) ?? processAumid;
+                bool frameHost = IsFrameHost(exe);
 
-                // A UWP window belongs to ApplicationFrameHost, whose process started long ago.
-                // The real app process has the same AUMID; use its start time for the recent list.
-                if (aumid != null && IsFrameHost(exe))
-                {
-                    if (!frameStartByAumid.TryGetValue(aumid, out var realStart))
-                    {
-                        realStart = Native.FindLatestStartByAumid(aumid);
-                        frameStartByAumid[aumid] = realStart;
-                    }
-                    if (realStart.HasValue) startUtc = realStart.Value;
-                }
+                // At startup a cloaked desktop window is one that lives on another virtual desktop.
+                // Cloaked Store windows are merely preloaded and do not count.
+                if (cloaked && (!LaunchFilter.IsApp(exe) || aumid?.Contains('!') == true)) return true;
 
-                hits.Add(new Hit(hwnd, exe, aumid, title, startUtc));
+                windows[hwnd] = pid;
+
+                // One more window of an app that is already on screen is not a launch. All UWP windows
+                // share the frame host process, so this check does not apply to them.
+                if (!frameHost && previousPids.Contains(pid)) return true;
+
+                var launchUtc = previous != null ? now : StartTime((int)pid, frameHost ? aumid : null);
+                var newName = LaunchFilter.IsApp(exe) ? Catalog.FriendlyName(exe) : null;
+                hits.Add(new Hit(exe, aumid, title, launchUtc, newName));
             }
             catch
             {
@@ -147,62 +170,74 @@ public sealed class ProcessWatcher
             return true;
         }, IntPtr.Zero);
 
-        return hits;
+        return new ScanResult(windows, hits);
+    }
+
+    private static bool IsAppWindow(IntPtr hwnd, out string title)
+    {
+        title = "";
+        // WS_EX_APPWINDOW forces a taskbar button, so owned or untitled windows with it are apps too.
+        bool forced = Native.IsAppWindow(hwnd);
+        if (!forced && (Native.IsToolWindow(hwnd) || Native.HasOwner(hwnd))) return false;
+
+        var text = Native.GetWindowTitle(hwnd).Trim();
+        title = text;
+        if (text.Length == 0) return forced;
+        return !JunkTitles.Any(t => text.Equals(t, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static DateTime StartTime(int pid, string? frameAumid)
+    {
+        // A UWP window belongs to ApplicationFrameHost, whose process started long ago.
+        // The real app process has the same AUMID; use its start time for the recent list.
+        if (frameAumid != null && Native.FindLatestStartByAumid(frameAumid) is { } real) return real;
+
+        using var process = Process.GetProcessById(pid);
+        return process.StartTime.ToUniversalTime();
     }
 
     private bool Apply(Hit hit)
     {
-        bool packaged = !string.IsNullOrEmpty(hit.Aumid) && hit.Aumid.Contains('!');
+        var entry = Find(hit);
+        if (entry == null)
+        {
+            entry = Create(hit);
+            if (entry == null) return false;
+            _store.Apps.Add(entry);
+        }
+        return entry.RegisterLaunch(hit.LaunchUtc);
+    }
 
+    private AppEntry? Find(Hit hit)
+    {
         AppEntry? entry = null;
         if (hit.Aumid != null)
         {
             entry = _store.Apps.FirstOrDefault(a =>
                 a.Aumid != null && a.Aumid.Equals(hit.Aumid, StringComparison.OrdinalIgnoreCase));
         }
-        entry ??= _store.Apps.FirstOrDefault(a =>
+        return entry ?? _store.Apps.FirstOrDefault(a =>
             a.TargetExe != null && a.TargetExe.Equals(hit.Exe, StringComparison.OrdinalIgnoreCase));
+    }
 
-        if (entry == null)
+    private static AppEntry? Create(Hit hit)
+    {
+        if (hit.Aumid != null && hit.Aumid.Contains('!') && !IsSystemAumid(hit.Aumid))
         {
-            if (packaged && !IsSystemAumid(hit.Aumid!))
+            return new AppEntry
             {
-                var name = hit.Title;
-                if (string.IsNullOrWhiteSpace(name)) name = PackageName(hit.Aumid!);
-                entry = new AppEntry
-                {
-                    Id = "aumid:" + hit.Aumid!.ToLowerInvariant(),
-                    Name = name,
-                    Aumid = hit.Aumid,
-                    TargetExe = IsFrameHost(hit.Exe) ? null : hit.Exe
-                };
-                _store.Apps.Add(entry);
-                entry.LastLaunchUtc = hit.StartUtc;
-                return true;
-            }
-
-            if (IsUnder(hit.Exe, _windowsDir) || IsUnder(hit.Exe, _windowsAppsDir)) return false;
-            if (IgnoredExeNames.Contains(Path.GetFileName(hit.Exe))) return false;
-
-            entry = Catalog.CreateFromExe(hit.Exe, null);
-            _store.Apps.Add(entry);
-            entry.LastLaunchUtc = hit.StartUtc;
-            return true;
+                Id = "aumid:" + hit.Aumid.ToLowerInvariant(),
+                Name = hit.Title.Length > 0 ? hit.Title : PackageName(hit.Aumid),
+                Aumid = hit.Aumid,
+                TargetExe = IsFrameHost(hit.Exe) ? null : hit.Exe
+            };
         }
 
-        if (hit.StartUtc > entry.LastLaunchUtc)
-        {
-            entry.LastLaunchUtc = hit.StartUtc;
-            return true;
-        }
-        return false;
+        return hit.NewAppName == null ? null : Catalog.CreateFromExe(hit.Exe, hit.NewAppName);
     }
 
     private static bool IsFrameHost(string exe) =>
         Path.GetFileName(exe).Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsUnder(string path, string directory) =>
-        path.StartsWith(directory, StringComparison.OrdinalIgnoreCase);
 
     private static bool IsSystemAumid(string aumid) =>
         SystemAumidFragments.Any(f => aumid.Contains(f, StringComparison.OrdinalIgnoreCase));

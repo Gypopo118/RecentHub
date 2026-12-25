@@ -19,6 +19,19 @@
         Icon="app.ico">
 
     <Window.Resources>
+        <!-- Одно меню на все плитки: отдельный экземпляр в каждой заметно замедляет открытие. -->
+        <ContextMenu x:Key="TileMenu" Opened="ItemMenu_Opened" Closed="Menu_Closed">
+            <MenuItem Header="Открыть" Tag="Open" Click="Menu_Launch" />
+            <MenuItem Header="Закрепить" Tag="Pin" Click="Menu_TogglePin" />
+            <MenuItem Header="Показать в папке" Tag="Folder" Click="Menu_ShowInFolder" />
+            <Separator />
+            <MenuItem Header="Скрыть вниз" Tag="Hide" Click="Menu_Hide" />
+            <MenuItem Header="Вернуть в недавние" Tag="Restore" Click="Menu_Restore"
+                      Visibility="Collapsed" />
+            <MenuItem Header="Удалить из списка" Tag="Remove" Click="Menu_Remove"
+                      Foreground="{StaticResource DangerBrush}" />
+        </ContextMenu>
+
         <DataTemplate x:Key="AppTile">
             <Border x:Name="Tile"
                     Width="74" Height="79" Margin="2,4" Padding="2,4"
@@ -31,19 +44,9 @@
                     DragOver="Item_DragOver"
                     DragLeave="Item_DragLeave"
                     Drop="Item_Drop"
+                    ContextMenu="{StaticResource TileMenu}"
                     ToolTip="{Binding Name}"
                     AutomationProperties.Name="{Binding Name}">
-                <Border.ContextMenu>
-                    <ContextMenu Opened="ItemMenu_Opened" Closed="Menu_Closed">
-                        <MenuItem Header="Открыть" Tag="Open" Click="Menu_Launch" />
-                        <MenuItem Header="Закрепить" Tag="Pin" Click="Menu_TogglePin" />
-                        <MenuItem Header="Показать в папке" Tag="Folder" Click="Menu_ShowInFolder" />
-                        <Separator />
-                        <MenuItem Header="Скрыть вниз" Tag="Hide" Click="Menu_Hide" />
-                        <MenuItem Header="Вернуть в недавние" Tag="Restore" Click="Menu_Restore"
-                                  Visibility="Collapsed" />
-                    </ContextMenu>
-                </Border.ContextMenu>
                 <Border.Style>
                     <Style TargetType="Border">
                         <Setter Property="Background" Value="Transparent" />

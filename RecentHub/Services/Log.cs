@@ -6,8 +6,7 @@ public static class Log
 {
     private static readonly object Gate = new();
 
-    private static readonly string Dir = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "RecentHub");
+    private static readonly string Dir = AppProfile.DataDir;
 
     public static void Write(Exception ex) => Write(ex.ToString());
 

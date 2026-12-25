@@ -8,6 +8,7 @@
         <SolidColorBrush x:Key="AccentBrush" Color="#FF60CDFF" />
         <SolidColorBrush x:Key="TextBrush" Color="#FFF2F3F5" />
         <SolidColorBrush x:Key="MutedBrush" Color="#FF9AA1AA" />
+        <SolidColorBrush x:Key="DangerBrush" Color="#FFFF6B6B" />
         <SolidColorBrush x:Key="PanelBrush" Color="#FF1B1D20" />
         <SolidColorBrush x:Key="HoverBrush" Color="#1AFFFFFF" />
 
@@ -144,7 +145,8 @@
             </Setter>
         </Style>
 
-        <Style TargetType="Separator">
+        <!-- Меню ищет стиль разделителя по этому ключу, а не по типу. -->
+        <Style x:Key="{x:Static MenuItem.SeparatorStyleKey}" TargetType="Separator">
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Separator">

@@ -1,3 +1,4 @@
+using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -15,6 +16,13 @@ namespace RecentHub;
 public partial class MainWindow : Window
 {
     private readonly AppStore _store;
+
+    // The lists are updated in place, so tiles that did not change are never rebuilt.
+    private readonly ObservableCollection<AppEntry> _pinned = new();
+    private readonly ObservableCollection<AppEntry> _recent = new();
+    private readonly ObservableCollection<AppEntry> _all = new();
+    private readonly ObservableCollection<AppEntry> _hidden = new();
+    private readonly ObservableCollection<AppEntry> _found = new();
 
     private DateTime _hiddenUtc = DateTime.MinValue;
     private bool _ready;
@@ -39,6 +47,12 @@ public partial class MainWindow : Window
         _store = store;
         InitializeComponent();
 
+        PinnedList.ItemsSource = _pinned;
+        RecentList.ItemsSource = _recent;
+        AllList.ItemsSource = _all;
+        HiddenList.ItemsSource = _hidden;
+        SearchResultsList.ItemsSource = _found;
+
         Closing += Window_Closing;
         PinnedZone.DragLeave += Zone_DragLeave;
         RecentZone.DragLeave += Zone_DragLeave;
@@ -55,6 +69,7 @@ public partial class MainWindow : Window
         var handle = new System.Windows.Interop.WindowInteropHelper(this).Handle;
         int style = Native.GetWindowLong(handle, Native.GwlStyle);
         Native.SetWindowLong(handle, Native.GwlStyle, style | Native.WsMinimizeBox);
+        Native.DisableTransitions(handle);
     }
 
     // ---------- public API used by App ----------
@@ -98,7 +113,6 @@ public partial class MainWindow : Window
         if (WindowState == WindowState.Normal && IsVisible)
         {
             PositionAboveTaskbar();
-            Refresh();
             if (!IsActive) Activate();
             FocusSearchIfOpen();
             return;
@@ -123,8 +137,6 @@ public partial class MainWindow : Window
             _opening = false;
         }
 
-        Refresh();
-        MainScroll.ScrollToTop();
     }
 
     public void AllowClose()
@@ -233,6 +245,7 @@ public partial class MainWindow : Window
         ClearDropHighlight();
         ClearZoneHighlight();
         CloseSearch(clearText: true);
+        MainScroll.ScrollToTop();
         if (WindowState != WindowState.Minimized) WindowState = WindowState.Minimized;
     }
 
@@ -302,7 +315,7 @@ public partial class MainWindow : Window
     {
         if (!_ready) return;
 
-        var visible = _store.Apps.Where(a => !a.Hidden).ToList();
+        var visible = _store.Apps.Where(a => !a.Hidden && !a.IsRemoved).ToList();
 
         var pinned = visible.Where(a => a.IsPinned)
                             .OrderBy(a => a.PinOrder)
@@ -322,15 +335,16 @@ public partial class MainWindow : Window
 
         // "Скрытое" — приложения, которые пользователь убрал из автоматической выдачи.
         // Закреплённые сюда не попадают: закрепление всегда возвращает в основной список.
-        var hidden = _store.Apps.Where(a => a.Hidden && !a.IsPinned)
+        var hidden = _store.Apps.Where(a => a.Hidden && !a.IsPinned && !a.IsRemoved)
                                .OrderByDescending(a => a.LastLaunchUtc)
                                .ThenBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase)
                                .ToList();
 
-        PinnedList.ItemsSource = pinned;
-        RecentList.ItemsSource = recent;
-        AllList.ItemsSource = all;
-        HiddenList.ItemsSource = hidden;
+        Sync(_pinned, pinned);
+        Sync(_recent, recent);
+        Sync(_all, all);
+        Sync(_hidden, hidden);
+        IconLoader.Request(pinned.Concat(recent).Concat(all).Concat(hidden));
 
         PinnedHintBox.Visibility = pinned.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         RecentSection.Visibility = recent.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -345,7 +359,6 @@ public partial class MainWindow : Window
         ScanningText.Visibility = !anyApps && _scanning ? Visibility.Visible : Visibility.Collapsed;
         EmptyText.Visibility = !anyApps && !_scanning ? Visibility.Visible : Visibility.Collapsed;
 
-        AutostartItem.IsChecked = Autostart.IsEnabled();
         FooterHint.Text = "Ctrl+F — поиск · правый клик — меню";
 
         bool hasQuery = _searchOpen && SearchBox.Text.Trim().Length > 0;
@@ -359,6 +372,22 @@ public partial class MainWindow : Window
         if (_scanning) ScanningText.Visibility = anyApps ? Visibility.Collapsed : Visibility.Visible;
     }
 
+    /// <summary>Turns <paramref name="current"/> into <paramref name="target"/> with the fewest changes.</summary>
+    internal static void Sync(ObservableCollection<AppEntry> current, List<AppEntry> target)
+    {
+        var wanted = new HashSet<AppEntry>(target);
+        for (int i = current.Count - 1; i >= 0; i--)
+            if (!wanted.Contains(current[i])) current.RemoveAt(i);
+
+        for (int i = 0; i < target.Count; i++)
+        {
+            if (i < current.Count && ReferenceEquals(current[i], target[i])) continue;
+            int from = current.IndexOf(target[i]);
+            if (from >= 0) current.Move(from, i);
+            else current.Insert(i, target[i]);
+        }
+    }
+
     private void ApplySearch(List<AppEntry> visible)
     {
         string query = SearchBox.Text.Trim();
@@ -370,7 +399,7 @@ public partial class MainWindow : Window
             .ThenBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
 
-        SearchResultsList.ItemsSource = matches;
+        Sync(_found, matches);
         SearchResultsHeader.Text = matches.Count == 0
             ? "Результаты поиска"
             : $"Результаты поиска ({matches.Count})";
@@ -436,17 +465,25 @@ public partial class MainWindow : Window
 
     // ---------- launch ----------
 
-    private void LaunchEntry(AppEntry entry)
+    private async void LaunchEntry(AppEntry entry)
     {
-        if (!Launcher.Launch(entry))
+        // Starting a program can take seconds (antivirus check, a sleeping drive), so the panel closes at
+        // once and the start runs in the background. The new window may still come to the front.
+        Native.AllowForegroundForAll();
+        var launch = Sta.Run("RecentHub launch", () => Launcher.Launch(entry));
+        HidePopup();
+
+        if (!await launch)
         {
+            if (_exiting) return;
+            ShowPopup();
             FooterHint.Text = "Не удалось запустить: " + entry.Name;
             return;
         }
 
         entry.LastLaunchUtc = DateTime.UtcNow;
         _store.Save();
-        HidePopup();
+        Refresh();
     }
 
     private void Item_MouseDown(object sender, MouseButtonEventArgs e)
@@ -714,6 +751,9 @@ public partial class MainWindow : Window
         if (menu.PlacementTarget is not FrameworkElement target) return;
         if (target.DataContext is not AppEntry entry) return;
 
+        // One menu serves all tiles, see TileMenu in the markup.
+        menu.DataContext = entry;
+
         foreach (var item in menu.Items.OfType<MenuItem>())
         {
             switch (item.Tag as string)
@@ -838,6 +878,17 @@ public partial class MainWindow : Window
         });
     }
 
+    private void Menu_Remove(object sender, RoutedEventArgs e)
+    {
+        if (EntryFromMenu(sender) is not AppEntry entry) return;
+
+        DeferMenuAction(() =>
+        {
+            entry.Remove(DateTime.UtcNow);
+            Commit();
+        });
+    }
+
     // ---------- footer menu ----------
 
     private void MenuButton_Click(object sender, RoutedEventArgs e)
@@ -851,23 +902,8 @@ public partial class MainWindow : Window
 
     private void Menu_Rescan(object sender, RoutedEventArgs e)
     {
-        DeferMenuAction(async () =>
-        {
-            SetScanning(true);
-            try
-            {
-                await Catalog.RescanAsync(_store);
-                HistoryImporter.Import(_store);
-                _store.Save();
-                Refresh();
-                IconWarmer.WarmAsync(Dispatcher, _store.Apps);
-            }
-            finally
-            {
-                _scanning = false;
-                Refresh();
-            }
-        });
+        if (_scanning) return;
+        DeferMenuAction(() => { _ = ((App)Application.Current).RescanAsync(); });
     }
 
     private void Menu_AddApp(object sender, RoutedEventArgs e)

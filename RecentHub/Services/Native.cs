@@ -11,7 +11,9 @@ internal static class Native
     public const int GwlExStyle = -20;
     public const int WsMinimizeBox = 0x00020000;
     public const long WsExToolWindow = 0x00000080;
+    public const long WsExAppWindow = 0x00040000;
     public const uint GwOwner = 4;
+    public const int DwmwaTransitionsForceDisabled = 3;
     public const int DwmwaCloaked = 14;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -43,6 +45,12 @@ internal static class Native
 
     [DllImport("user32.dll")]
     public static extern uint GetDpiForWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
+    /// <summary>Lets the program that is about to start take the focus after our panel gives it up.</summary>
+    public static void AllowForegroundForAll() => AllowSetForegroundWindow(-1);
 
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
@@ -78,6 +86,22 @@ internal static class Native
 
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr hWnd, int attribute, out int value, int size);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hWnd, int attribute, ref int value, int size);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct PROCESS_POWER_THROTTLING_STATE
+    {
+        public uint Version, ControlMask, StateMask;
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll")]
+    private static extern bool SetProcessInformation(
+        IntPtr process, int infoClass, ref PROCESS_POWER_THROTTLING_STATE info, int size);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);
@@ -203,6 +227,29 @@ internal static class Native
     {
         try { return (GetWindowLong(hWnd, GwlExStyle) & WsExToolWindow) != 0; }
         catch { return false; }
+    }
+
+    public static bool IsAppWindow(IntPtr hWnd)
+    {
+        try { return (GetWindowLong(hWnd, GwlExStyle) & WsExAppWindow) != 0; }
+        catch { return false; }
+    }
+
+    /// <summary>Shows and hides the window at once instead of playing the minimize/restore animation.</summary>
+    public static void DisableTransitions(IntPtr hWnd)
+    {
+        int on = 1;
+        try { _ = DwmSetWindowAttribute(hWnd, DwmwaTransitionsForceDisabled, ref on, sizeof(int)); }
+        catch { }
+    }
+
+    /// <summary>Windows 11 slows down processes whose windows are minimized; this one must wake up at once.</summary>
+    public static void DisablePowerThrottling()
+    {
+        const int processPowerThrottling = 4;
+        var state = new PROCESS_POWER_THROTTLING_STATE { Version = 1, ControlMask = 1, StateMask = 0 };
+        try { SetProcessInformation(GetCurrentProcess(), processPowerThrottling, ref state, Marshal.SizeOf(state)); }
+        catch { }
     }
 
     public static bool HasOwner(IntPtr hWnd)
