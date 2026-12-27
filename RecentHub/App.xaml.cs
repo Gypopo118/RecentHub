@@ -71,11 +71,9 @@ public partial class App : Application
 
         _window = new MainWindow(store);
         MainWindow = _window;
-        _window.WindowState = WindowState.Minimized; // taskbar button only, no popup
-        _window.Show();
         _window.MarkReady();
-
-        _window.SetScanning(true);
+        _window.SetScanning(true); // fills the lists, so the warm-up draws the real tiles
+        _window.ShowWarmedUp(); // ends up as a taskbar button only, no popup
         _watcher = new ProcessWatcher(store);
         _watcher.Changed += RefreshUi;
         _watcher.Start();

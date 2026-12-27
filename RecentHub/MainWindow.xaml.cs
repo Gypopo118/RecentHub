@@ -29,6 +29,7 @@ public partial class MainWindow : Window
     private bool _pendingShow;
     private bool _exiting;
     private bool _opening;
+    private bool _warmingUp;
     private bool _scanning;
     private bool _searchOpen;
     private bool _dialogOpen;
@@ -84,6 +85,42 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>
+    /// First show after the start. A window that starts minimized is not drawn until the first click, which
+    /// then waits for all tiles, fonts and the renderer. So draw it once beyond the screen edge, without
+    /// taking the focus, and only then minimize it.
+    /// </summary>
+    public void ShowWarmedUp()
+    {
+        _warmingUp = true;
+        Left = SystemParameters.VirtualScreenLeft - Width - 200;
+        Top = SystemParameters.VirtualScreenTop;
+        ShowActivated = false;
+        ContentRendered += WarmUp_ContentRendered;
+        Show();
+    }
+
+    private void WarmUp_ContentRendered(object? sender, EventArgs e)
+    {
+        ContentRendered -= WarmUp_ContentRendered;
+        Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, new Action(() =>
+        {
+            if (!_warmingUp || _exiting) return; // the user has already opened the panel
+
+            Native.MinimizeWithoutActivation(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+            _warmingUp = false;
+            PositionAboveTaskbar(); // the next restore must not start beyond the screen edge
+        }));
+    }
+
+    protected override void OnActivated(EventArgs e)
+    {
+        base.OnActivated(e);
+
+        // A taskbar click during the warm-up activates the window instead of restoring it.
+        if (_warmingUp) ShowPopup();
+    }
+
     public void SetScanning(bool scanning)
     {
         _scanning = scanning;
@@ -109,6 +146,7 @@ public partial class MainWindow : Window
             return;
         }
         if (_exiting) return;
+        _warmingUp = false;
 
         if (WindowState == WindowState.Normal && IsVisible)
         {
@@ -150,7 +188,7 @@ public partial class MainWindow : Window
     {
         if (WindowState == WindowState.Minimized)
         {
-            if (!_opening) _hiddenUtc = DateTime.UtcNow;
+            if (!_opening && !_warmingUp) _hiddenUtc = DateTime.UtcNow;
             ClearDropHighlight();
             ClearZoneHighlight();
             return;

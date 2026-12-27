@@ -9,7 +9,7 @@
     <RootNamespace>RecentHub</RootNamespace>
     <ApplicationIcon>app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
-    <Version>1.2.0</Version>
+    <Version>1.2.1</Version>
     <AssemblyTitle>RecentHub</AssemblyTitle>
     <Product>RecentHub</Product>
     <Description>Панель недавних и закреплённых приложений для панели задач Windows 11</Description>

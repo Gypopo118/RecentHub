@@ -235,6 +235,12 @@ internal static class Native
         catch { return false; }
     }
 
+    [DllImport("user32.dll")]
+    private static extern bool ShowWindow(IntPtr hWnd, int command);
+
+    /// <summary>Minimizes the window and leaves the focus where it is.</summary>
+    public static void MinimizeWithoutActivation(IntPtr hWnd) => ShowWindow(hWnd, 7 /* SW_SHOWMINNOACTIVE */);
+
     /// <summary>Shows and hides the window at once instead of playing the minimize/restore animation.</summary>
     public static void DisableTransitions(IntPtr hWnd)
     {
