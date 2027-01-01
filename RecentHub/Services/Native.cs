@@ -52,6 +52,69 @@ internal static class Native
     /// <summary>Lets the program that is about to start take the focus after our panel gives it up.</summary>
     public static void AllowForegroundForAll() => AllowSetForegroundWindow(-1);
 
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int key);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr WindowFromPoint(POINT point);
+
+    public static bool IsMouseButtonDown() =>
+        ((GetAsyncKeyState(1 /* VK_LBUTTON */) | GetAsyncKeyState(2 /* VK_RBUTTON */)) & 0x8000) != 0;
+
+    public const int WmInput = 0x00FF;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RAWINPUTDEVICE
+    {
+        public ushort UsagePage, Usage;
+        public uint Flags;
+        public IntPtr Target;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool RegisterRawInputDevices(RAWINPUTDEVICE[] devices, uint count, uint size);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetRawInputData(IntPtr input, uint command, byte[] data, ref uint size, uint headerSize);
+
+    private static readonly byte[] RawInputBuffer = new byte[128];
+
+    /// <summary>
+    /// Sends WM_INPUT to the window for every mouse event, also when another program has the focus. Unlike a
+    /// mouse hook it cannot slow the mouse down, unlike polling it does not miss short clicks.
+    /// </summary>
+    public static void WatchMouse(IntPtr hWnd, bool on)
+    {
+        var device = new RAWINPUTDEVICE
+        {
+            UsagePage = 1, Usage = 2, // generic desktop, mouse
+            Flags = on ? 0x100u /* RIDEV_INPUTSINK */ : 0x1u /* RIDEV_REMOVE */,
+            Target = on ? hWnd : IntPtr.Zero
+        };
+        if (!RegisterRawInputDevices(new[] { device }, 1, (uint)Marshal.SizeOf<RAWINPUTDEVICE>()) && on)
+            Log.Write("RegisterRawInputDevices failed: " + Marshal.GetLastWin32Error());
+    }
+
+    /// <summary>True if this WM_INPUT reports that a mouse button went down. Call on the UI thread only.</summary>
+    public static bool IsMousePress(IntPtr rawInput)
+    {
+        int headerSize = 8 + 2 * IntPtr.Size;
+        uint size = (uint)RawInputBuffer.Length;
+        uint read = GetRawInputData(rawInput, 0x10000003 /* RID_INPUT */, RawInputBuffer, ref size, (uint)headerSize);
+        if (read == uint.MaxValue || read < headerSize + 8) return false;
+        if (BitConverter.ToUInt32(RawInputBuffer, 0) != 0 /* RIM_TYPEMOUSE */) return false;
+
+        const int anyButtonDown = 0x0001 | 0x0004 | 0x0010; // left, right, middle
+        return (BitConverter.ToUInt16(RawInputBuffer, headerSize + 4) & anyButtonDown) != 0;
+    }
+
+    public static bool IsCursorOverOurWindow()
+    {
+        if (!GetCursorPos(out var point)) return false;
+        GetWindowThreadProcessId(WindowFromPoint(point), out uint processId);
+        return processId == (uint)Environment.ProcessId;
+    }
+
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")]

@@ -24,6 +24,15 @@ public partial class MainWindow : Window
     private readonly ObservableCollection<AppEntry> _hidden = new();
     private readonly ObservableCollection<AppEntry> _found = new();
 
+    // Runs only while the panel is open, see FocusWatch.
+    private readonly FocusWatch _focusWatch = new();
+    private readonly DispatcherTimer _focusTimer = new(DispatcherPriority.Input)
+    {
+        Interval = TimeSpan.FromMilliseconds(50)
+    };
+    private IntPtr _handle;
+    private bool _watchingMouse;
+
     private DateTime _hiddenUtc = DateTime.MinValue;
     private bool _ready;
     private bool _pendingShow;
@@ -55,6 +64,7 @@ public partial class MainWindow : Window
         SearchResultsList.ItemsSource = _found;
 
         Closing += Window_Closing;
+        _focusTimer.Tick += FocusTimer_Tick;
         PinnedZone.DragLeave += Zone_DragLeave;
         RecentZone.DragLeave += Zone_DragLeave;
         AllZone.DragLeave += Zone_DragLeave;
@@ -71,6 +81,9 @@ public partial class MainWindow : Window
         int style = Native.GetWindowLong(handle, Native.GwlStyle);
         Native.SetWindowLong(handle, Native.GwlStyle, style | Native.WsMinimizeBox);
         Native.DisableTransitions(handle);
+
+        _handle = handle;
+        System.Windows.Interop.HwndSource.FromHwnd(handle)?.AddHook(WndProc);
     }
 
     // ---------- public API used by App ----------
@@ -151,7 +164,8 @@ public partial class MainWindow : Window
         if (WindowState == WindowState.Normal && IsVisible)
         {
             PositionAboveTaskbar();
-            if (!IsActive) Activate();
+            StartFocusWatch();
+            if (!IsForegroundInOurProcess()) Activate();
             FocusSearchIfOpen();
             return;
         }
@@ -206,22 +220,89 @@ public partial class MainWindow : Window
         }
 
         PositionAboveTaskbar();
+        StartFocusWatch();
         Activate();
         FocusSearchIfOpen();
     }
 
+    private void StartFocusWatch()
+    {
+        _focusWatch.Opened(Environment.TickCount64);
+        SetMouseWatch(true);
+        _focusTimer.Start();
+    }
+
+    private void SetMouseWatch(bool on)
+    {
+        if (_watchingMouse == on) return;
+        _watchingMouse = on;
+        Native.WatchMouse(_handle, on);
+    }
+
+    private IntPtr WndProc(IntPtr hWnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        if (message == Native.WmInput && _watchingMouse && Native.IsMousePress(lParam) &&
+            !Native.IsCursorOverOurWindow())
+            CheckFocus(pressedOutside: true);
+        return IntPtr.Zero;
+    }
+
+    private void FocusTimer_Tick(object? sender, EventArgs e)
+    {
+        if (_exiting || WindowState != WindowState.Normal)
+        {
+            SetMouseWatch(false);
+
+            // The press that closed the panel may be on our taskbar button. Releasing it restores the
+            // window, so the time in which that restore is ignored counts from the release.
+            if (!_exiting && Native.IsMouseButtonDown()) _hiddenUtc = DateTime.UtcNow;
+            else _focusTimer.Stop();
+            return;
+        }
+
+        CheckFocus(pressedOutside: false);
+    }
+
+    private void CheckFocus(bool pressedOutside)
+    {
+        if (WindowState != WindowState.Normal || !CanCloseOnFocusLoss()) return;
+
+        bool ours = IsForegroundInOurProcess();
+        var action = _focusWatch.Next(Environment.TickCount64, Native.GetForegroundWindow(), ours, pressedOutside);
+
+        // With the focus in place its loss is enough to go by.
+        if (ours) SetMouseWatch(false);
+
+        switch (action)
+        {
+            case FocusAction.TakeFocus:
+                Activate();
+                break;
+            case FocusAction.Hide:
+                HidePopup();
+                break;
+        }
+    }
+
+    /// <summary>False while a menu, its action or a dialog is being handled.</summary>
+    private bool CanCloseOnFocusLoss() =>
+        !_exiting && !_dialogOpen && !_menuActionPending && _openMenus == 0 &&
+        (DateTime.UtcNow - _lastMenuActionUtc).TotalMilliseconds >= 400;
+
     private void Window_Deactivated(object? sender, EventArgs e)
     {
         if (_exiting || _opening || !_ready) return;
+
+        // A minimized window can lose the focus too. That is not a closing, so the next click must open it.
+        if (WindowState != WindowState.Normal) return;
 
         _hiddenUtc = DateTime.UtcNow;
 
         // Let a menu click or a dialog settle before deciding that the flyout should close.
         Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
-            if (_exiting || _dialogOpen || _menuActionPending || _openMenus > 0) return;
-            if ((DateTime.UtcNow - _lastMenuActionUtc).TotalMilliseconds < 400) return;
-            if (WindowState != WindowState.Normal || IsActive) return;
+            // IsActive is not checked: it can be stale. What is skipped here is caught by the focus watch.
+            if (!CanCloseOnFocusLoss() || WindowState != WindowState.Normal) return;
             if (IsForegroundInOurProcess()) return;
             HidePopup();
         }));
@@ -824,10 +905,8 @@ public partial class MainWindow : Window
 
         Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
         {
-            if (_exiting || _openMenus > 0 || _menuActionPending || _dialogOpen) return;
-            if ((DateTime.UtcNow - _lastMenuActionUtc).TotalMilliseconds < 400) return;
-            if (WindowState != WindowState.Normal) return;
-            if (!IsActive && !IsForegroundInOurProcess()) HidePopup();
+            if (!CanCloseOnFocusLoss() || WindowState != WindowState.Normal) return;
+            if (!IsForegroundInOurProcess()) HidePopup();
         }));
     }
 

@@ -21,7 +21,8 @@ public partial class App : Application
 
         if (!created)
         {
-            // Already running: ask the first instance to show the flyout.
+            // Already running: ask the first instance to show the flyout and pass on the right to take the focus.
+            Native.AllowForegroundForAll();
             try { _showEvent.Set(); } catch { }
             base.OnStartup(e);
             Shutdown(0);
